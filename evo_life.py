@@ -16,6 +16,7 @@ All configuration parameters are grouped near the top of the file.
 import math
 import random
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, Dict
 
@@ -78,6 +79,23 @@ MAX_SENSE = 200.0
 
 MIN_METABOLISM = 0.3
 MAX_METABOLISM = 2.5
+
+# Predation visuals
+PREDATION_EFFECT_DURATION = 0.45
+PREY_FLASH_DURATION = 0.12
+RIPPLE_DURATION = 0.28
+SIPHON_ORB_COUNT = 10
+SIPHON_ORB_TRAVEL = 0.30
+
+# Death visuals (age / starvation)
+DEATH_STARVATION_DURATION = 0.55
+DEATH_AGE_DURATION = 0.75
+DEATH_PARTICLE_COUNT = 12
+DEATH_PARTICLE_SPEED = 60.0
+
+# Predator bite "snap"
+BITE_PULSE_DURATION = 0.18
+BITE_PULSE_SCALE = 0.22
 
 
 def compute_layout(screen_width: int, screen_height: int) -> Tuple[int, int, int]:
@@ -183,6 +201,8 @@ class Creature:
     species_id: int
     id: int
     alive: bool = True
+    bite_pulse: float = 0.0
+    predation_flash: float = 0.0
 
     def position(self) -> Tuple[float, float]:
         return self.x, self.y
@@ -212,13 +232,24 @@ class Creature:
                 MOVE_COST_FACTOR * move_mag +
                 SIZE_COST_FACTOR * self.genome.size)
 
-    def update(self, dt: float, env: "Environment", others: List["Creature"]):
+    def update(
+        self,
+        dt: float,
+        env: "Environment",
+        others: List["Creature"],
+        record_predation: Optional[Callable[["Creature", "Creature"], None]] = None,
+        record_death: Optional[Callable[["Creature", str], None]] = None,
+    ):
         """Update creature state for one time step."""
         if not self.alive:
             return
 
         self.age += dt
+        self.bite_pulse = max(0.0, self.bite_pulse - dt)
+        self.predation_flash = max(0.0, self.predation_flash - dt)
         if self.age >= self.max_age():
+            if record_death is not None:
+                record_death(self, "age")
             self.die(reason="age")
             return
 
@@ -307,6 +338,8 @@ class Creature:
         self.energy -= self.metabolic_cost_per_second() * dt
 
         if self.energy <= 0:
+            if record_death is not None:
+                record_death(self, "starvation")
             self.die(reason="starvation")
             return
 
@@ -316,11 +349,14 @@ class Creature:
 
         # Try to eat prey
         if diet in ("carnivore", "omnivore"):
-            self.try_eat_prey(others)
+            self.try_eat_prey(others, record_predation=record_predation)
 
         # Check starvation again after possible gain
         if self.energy <= 0:
+            if record_death is not None:
+                record_death(self, "starvation")
             self.die(reason="starvation")
+            return
 
     def die(self, reason: str = ""):
         self.alive = False
@@ -342,7 +378,11 @@ class Creature:
                 new_plants.append((px, py))
         env.plants = new_plants
 
-    def try_eat_prey(self, others: List["Creature"]):
+    def try_eat_prey(
+        self,
+        others: List["Creature"],
+        record_predation: Optional[Callable[["Creature", "Creature"], None]] = None,
+    ):
         """Consume smaller creatures within radius."""
         r2 = self.radius() ** 2
         for c in others:
@@ -353,6 +393,8 @@ class Creature:
             dx = c.x - self.x
             dy = c.y - self.y
             if dx * dx + dy * dy <= r2:
+                if record_predation is not None:
+                    record_predation(self, c)
                 c.die(reason="predation")
                 self.energy += ENERGY_FROM_PREY
 
@@ -388,12 +430,50 @@ class Environment:
 # SIMULATION LOGIC
 # ================
 
+@dataclass
+class PredationEffect:
+    predator_id: int
+    prey_species_id: int
+    prey_pos: Tuple[float, float]
+    predator_pos_fallback: Tuple[float, float]
+    elapsed: float = 0.0
+    duration: float = PREDATION_EFFECT_DURATION
+    orb_specs: List[Tuple[float, float, float]] = field(default_factory=list)  # (delay, jitter, size)
+
+    def advance(self, dt: float) -> None:
+        self.elapsed += dt
+
+    def alive(self) -> bool:
+        return self.elapsed < self.duration
+
+
+@dataclass
+class DeathEffect:
+    pos: Tuple[float, float]
+    species_id: int
+    shape: str  # herbivore / omnivore / carnivore
+    radius: float
+    dir: Tuple[float, float]
+    reason: str  # age / starvation
+    elapsed: float = 0.0
+    duration: float = 0.0
+    particle_specs: List[Tuple[float, float, float]] = field(default_factory=list)  # (angle, speed, size)
+
+    def advance(self, dt: float) -> None:
+        self.elapsed += dt
+
+    def alive(self) -> bool:
+        return self.elapsed < self.duration
+
+
 class Simulation:
     def __init__(self, world_width: int, world_height: int):
         self.next_creature_id = 1
         self.next_species_id = 1
         self.creatures: List[Creature] = []
         self.species_colors: Dict[int, Tuple[int, int, int]] = {}
+        self.effects: List[PredationEffect] = []
+        self.death_effects: List[DeathEffect] = []
         self.world_width = max(1, int(world_width))
         self.world_height = max(1, int(world_height))
         self.env = Environment(self.world_width, self.world_height)
@@ -424,6 +504,8 @@ class Simulation:
         self.next_species_id = 1
         self.creatures.clear()
         self.species_colors.clear()
+        self.effects.clear()
+        self.death_effects.clear()
         self.env = Environment(self.world_width, self.world_height)
 
         # Initial plants
@@ -435,6 +517,61 @@ class Simulation:
             self.spawn_creature(genome, species_id=self.next_species_id)
         # We consider initial population as one species
         self.next_species_id += 1
+
+    def record_predation(self, predator: Creature, prey: Creature) -> None:
+        predator.bite_pulse = BITE_PULSE_DURATION
+        predator.predation_flash = PREY_FLASH_DURATION
+        orb_specs = [
+            (
+                random.uniform(0.0, 0.12),
+                random.uniform(-1.0, 1.0),
+                random.uniform(0.7, 1.3),
+            )
+            for _ in range(SIPHON_ORB_COUNT)
+        ]
+        self.effects.append(
+            PredationEffect(
+                predator_id=predator.id,
+                prey_species_id=prey.species_id,
+                prey_pos=(prey.x, prey.y),
+                predator_pos_fallback=(predator.x, predator.y),
+                orb_specs=orb_specs,
+            )
+        )
+
+    def record_death(self, creature: Creature, reason: str) -> None:
+        if reason not in ("age", "starvation"):
+            return
+
+        speed = math.hypot(creature.vx, creature.vy)
+        if speed > 1e-3:
+            dirx = creature.vx / speed
+            diry = creature.vy / speed
+        else:
+            dirx, diry = 1.0, 0.0
+
+        duration = DEATH_AGE_DURATION if reason == "age" else DEATH_STARVATION_DURATION
+        particle_specs = [
+            (
+                random.uniform(0.0, 2.0 * math.pi),
+                random.uniform(DEATH_PARTICLE_SPEED * 0.6, DEATH_PARTICLE_SPEED * 1.2),
+                random.uniform(0.8, 1.5),
+            )
+            for _ in range(DEATH_PARTICLE_COUNT)
+        ]
+
+        self.death_effects.append(
+            DeathEffect(
+                pos=(creature.x, creature.y),
+                species_id=creature.species_id,
+                shape=creature.diet_type(),
+                radius=creature.radius(),
+                dir=(dirx, diry),
+                reason=reason,
+                duration=duration,
+                particle_specs=particle_specs,
+            )
+        )
 
     def spawn_creature(self, genome: Genome, species_id: int, pos: Optional[Tuple[float, float]] = None):
         if len(self.creatures) >= MAX_CREATURES:
@@ -482,7 +619,13 @@ class Simulation:
         # Update all creatures
         alive_creatures = [c for c in self.creatures if c.alive]
         for c in alive_creatures:
-            c.update(dt, self.env, alive_creatures)
+            c.update(
+                dt,
+                self.env,
+                alive_creatures,
+                record_predation=self.record_predation,
+                record_death=self.record_death,
+            )
 
         # Reproduction
         children: List[Tuple[Genome, int, Tuple[float, float], Genome]] = []
@@ -540,6 +683,15 @@ class Simulation:
 
         # Remove dead creatures from the main list periodically
         self.creatures = [c for c in self.creatures if c.alive]
+
+        # Update / expire transient effects
+        for e in self.effects:
+            e.advance(dt)
+        self.effects = [e for e in self.effects if e.alive()]
+
+        for e in self.death_effects:
+            e.advance(dt)
+        self.death_effects = [e for e in self.death_effects if e.alive()]
 
     def collect_stats(self) -> dict:
         """Collect simple metrics for display."""
@@ -599,12 +751,186 @@ def hsv_to_rgb(h: float, s: float, v: float) -> Tuple[int, int, int]:
 # RENDERING
 # ================
 
+def _clamp01(x: float) -> float:
+    return max(0.0, min(1.0, x))
+
+
+def _smoothstep(t: float) -> float:
+    t = _clamp01(t)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def draw_predation_effects(
+    effects_layer: pygame.Surface,
+    sim: Simulation,
+    creature_by_id: Dict[int, Creature],
+):
+    for e in sim.effects:
+        start_x, start_y = e.prey_pos
+        predator = creature_by_id.get(e.predator_id)
+        if predator is not None and predator.alive:
+            end_x, end_y = predator.x, predator.y
+        else:
+            end_x, end_y = e.predator_pos_fallback
+
+        dx = end_x - start_x
+        dy = end_y - start_y
+        dist = math.hypot(dx, dy)
+        if dist > 1e-6:
+            uy = dy / dist
+            ux = dx / dist
+        else:
+            ux, uy = 1.0, 0.0
+        px, py = -uy, ux
+
+        prey_color = sim.get_species_color(e.prey_species_id)
+
+        # Predator flash (to make it obvious who did it)
+        if predator is not None and predator.alive and predator.predation_flash > 0.0:
+            t = _clamp01(predator.predation_flash / PREY_FLASH_DURATION)
+            alpha = int(220 * t)
+            px_x, px_y = int(predator.x), int(predator.y)
+            r = max(1, int(predator.radius() * 1.2))
+            diet = predator.diet_type()
+
+            if diet == "omnivore":
+                rect = pygame.Rect(px_x - r, px_y - r, r * 2, r * 2)
+                pygame.draw.rect(effects_layer, (255, 255, 255, alpha), rect, 3)
+            else:
+                speed = math.hypot(predator.vx, predator.vy)
+                if speed > 1e-3:
+                    dirx = predator.vx / speed
+                    diry = predator.vy / speed
+                else:
+                    dirx, diry = 1.0, 0.0
+                p1 = (px_x + int(dirx * r), px_y + int(diry * r))
+                perp_x, perp_y = -diry, dirx
+                p2 = (px_x + int(-dirx * r + perp_x * r * 0.7), px_y + int(-diry * r + perp_y * r * 0.7))
+                p3 = (px_x + int(-dirx * r - perp_x * r * 0.7), px_y + int(-diry * r - perp_y * r * 0.7))
+                pygame.draw.polygon(effects_layer, (255, 255, 255, alpha), [p1, p2, p3], 3)
+
+        # Prey flash (quick, high-contrast)
+        if e.elapsed < PREY_FLASH_DURATION:
+            phase = int(e.elapsed * 45) % 2
+            flash = (255, 255, 255, 220) if phase == 0 else (255, 80, 80, 220)
+            flash_r = int(7 + 10 * _clamp01(e.elapsed / PREY_FLASH_DURATION))
+            pygame.draw.circle(effects_layer, flash, (int(start_x), int(start_y)), flash_r, 2)
+
+        # Ripple (subtle)
+        if e.elapsed < RIPPLE_DURATION:
+            t = _smoothstep(e.elapsed / RIPPLE_DURATION)
+            alpha = int(140 * (1.0 - t))
+            ripple_r = int(_lerp(6.0, 26.0, t))
+            pygame.draw.circle(effects_layer, (240, 240, 240, alpha), (int(start_x), int(start_y)), ripple_r, 1)
+
+        # Energy siphon orbs
+        for delay, jitter, size_scale in e.orb_specs:
+            u = (e.elapsed - delay) / SIPHON_ORB_TRAVEL
+            if u <= 0.0:
+                continue
+            u = _smoothstep(u)
+            if u >= 1.0:
+                continue
+
+            wobble = jitter * (1.0 - u) * 7.0
+            ox = start_x + dx * u + px * wobble
+            oy = start_y + dy * u + py * wobble
+
+            alpha = int(210 * (1.0 - u))
+            r = max(2, int(3.0 * size_scale))
+            pygame.draw.circle(
+                effects_layer,
+                (prey_color[0], prey_color[1], prey_color[2], alpha),
+                (int(ox), int(oy)),
+                r,
+            )
+
+
+def draw_death_effects(effects_layer: pygame.Surface, sim: Simulation):
+    for e in sim.death_effects:
+        x, y = e.pos
+        t = _clamp01(e.elapsed / max(1e-6, e.duration))
+        st = _smoothstep(t)
+
+        base_color = sim.get_species_color(e.species_id)
+
+        if e.reason == "starvation":
+            # Grey-ish poof + particles
+            alpha_ring = int(160 * (1.0 - st))
+            ring_r = int(_lerp(max(4.0, e.radius * 0.6), e.radius * 2.4, st))
+            pygame.draw.circle(effects_layer, (200, 200, 200, alpha_ring), (int(x), int(y)), ring_r, 1)
+
+            for angle, speed, size_scale in e.particle_specs:
+                px = x + math.cos(angle) * speed * (e.elapsed * (1.0 - 0.15 * st))
+                py = y + math.sin(angle) * speed * (e.elapsed * (1.0 - 0.15 * st))
+                alpha = int(190 * (1.0 - st))
+                r = max(1, int(2.5 * size_scale))
+                pygame.draw.circle(effects_layer, (190, 190, 190, alpha), (int(px), int(py)), r)
+
+            # Faint shrinking silhouette
+            shrink = 1.0 - 0.55 * st
+            rr = max(1, int(e.radius * shrink))
+            sil_alpha = int(90 * (1.0 - st))
+            if e.shape == "herbivore":
+                pygame.draw.circle(effects_layer, (120, 120, 120, sil_alpha), (int(x), int(y)), rr, 2)
+            elif e.shape == "omnivore":
+                pygame.draw.rect(
+                    effects_layer,
+                    (120, 120, 120, sil_alpha),
+                    pygame.Rect(int(x - rr), int(y - rr), rr * 2, rr * 2),
+                    2,
+                )
+            else:
+                dirx, diry = e.dir
+                p1 = (int(x + dirx * rr), int(y + diry * rr))
+                perp_x, perp_y = -diry, dirx
+                p2 = (int(x + (-dirx * rr + perp_x * rr * 0.7)), int(y + (-diry * rr + perp_y * rr * 0.7)))
+                p3 = (int(x + (-dirx * rr - perp_x * rr * 0.7)), int(y + (-diry * rr - perp_y * rr * 0.7)))
+                pygame.draw.polygon(effects_layer, (120, 120, 120, sil_alpha), [p1, p2, p3], 2)
+
+        else:
+            # Age: soft halo + gentle fade
+            halo_alpha = int(170 * (1.0 - st))
+            halo_r = int(_lerp(max(6.0, e.radius * 0.7), e.radius * 2.8, st))
+            pygame.draw.circle(effects_layer, (210, 230, 255, halo_alpha), (int(x), int(y)), halo_r, 2)
+
+            # Subtle particles (less violent than starvation)
+            for angle, speed, size_scale in e.particle_specs[: max(6, DEATH_PARTICLE_COUNT // 2)]:
+                px = x + math.cos(angle) * (0.55 * speed) * e.elapsed
+                py = y + math.sin(angle) * (0.55 * speed) * e.elapsed
+                alpha = int(120 * (1.0 - st))
+                r = max(1, int(2.2 * size_scale))
+                pygame.draw.circle(effects_layer, (220, 235, 255, alpha), (int(px), int(py)), r, 1)
+
+            # Faint shrinking silhouette in species color
+            shrink = 1.0 - 0.65 * st
+            rr = max(1, int(e.radius * shrink))
+            sil_alpha = int(110 * (1.0 - st))
+            c = (base_color[0], base_color[1], base_color[2], sil_alpha)
+            if e.shape == "herbivore":
+                pygame.draw.circle(effects_layer, c, (int(x), int(y)), rr, 2)
+            elif e.shape == "omnivore":
+                pygame.draw.rect(effects_layer, c, pygame.Rect(int(x - rr), int(y - rr), rr * 2, rr * 2), 2)
+            else:
+                dirx, diry = e.dir
+                p1 = (int(x + dirx * rr), int(y + diry * rr))
+                perp_x, perp_y = -diry, dirx
+                p2 = (int(x + (-dirx * rr + perp_x * rr * 0.7)), int(y + (-diry * rr + perp_y * rr * 0.7)))
+                p3 = (int(x + (-dirx * rr - perp_x * rr * 0.7)), int(y + (-diry * rr - perp_y * rr * 0.7)))
+                pygame.draw.polygon(effects_layer, c, [p1, p2, p3], 2)
+
+
 def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.Font):
     screen_width, screen_height = screen.get_size()
     world_width, world_height, panel_width = compute_layout(screen_width, screen_height)
 
     # World background
     screen.fill((0, 0, 0))
+    effects_layer = pygame.Surface((world_width, world_height), pygame.SRCALPHA)
 
     # =======================
     # 1) DRAW PLANTS (SQUARES)
@@ -617,14 +943,27 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
     # =======================
     # 2) DRAW CREATURES (DIFFERENT SHAPES)
     # =======================
+    creature_by_id = {c.id: c for c in sim.creatures if c.alive}
     for c in sim.creatures:
         if not c.alive:
             continue
 
         species_color = sim.get_species_color(c.species_id)
         x, y = int(c.x), int(c.y)
-        r = int(c.radius())
+        base_r = int(c.radius())
         diet = c.diet_type()
+
+        speed = math.hypot(c.vx, c.vy)
+        if speed > 1e-3:
+            dirx = c.vx / speed
+            diry = c.vy / speed
+        else:
+            dirx, diry = 1.0, 0.0
+
+        pulse = 0.0
+        if c.bite_pulse > 0.0:
+            pulse = BITE_PULSE_SCALE * (c.bite_pulse / BITE_PULSE_DURATION)
+        r = max(1, int(base_r * (1.0 + pulse)))
 
         # Main shape by diet
         if diet == "herbivore":
@@ -636,13 +975,6 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
 
         else:
             # Carnivore triangle
-            speed = math.hypot(c.vx, c.vy)
-            if speed > 1e-3:
-                dirx = c.vx / speed
-                diry = c.vy / speed
-            else:
-                dirx, diry = 1.0, 0.0
-
             p1 = (x + int(dirx * r), y + int(diry * r))
             perp_x, perp_y = -diry, dirx
             p2 = (x + int(-dirx * r + perp_x * r * 0.7),
@@ -666,11 +998,14 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
             pygame.draw.polygon(screen, border_color, [p1, p2, p3], 2)
 
         # Heading line
-        speed = math.hypot(c.vx, c.vy)
         if speed > 1e-3:
-            hx = x + int((c.vx / speed) * r)
-            hy = y + int((c.vy / speed) * r)
+            hx = x + int(dirx * r)
+            hy = y + int(diry * r)
             pygame.draw.line(screen, border_color, (x, y), (hx, hy), 1)
+
+    draw_predation_effects(effects_layer, sim, creature_by_id)
+    draw_death_effects(effects_layer, sim)
+    screen.blit(effects_layer, (0, 0))
 
     # =======================
     # RIGHT PANEL
@@ -679,6 +1014,34 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
     pygame.draw.rect(screen, (15, 15, 15), panel_rect)
 
     stats = sim.collect_stats()
+    panel_right = world_width + panel_width
+
+    def blit_wrapped(text: str, x0: int, y0: int, max_width: int, color=(200, 200, 200)) -> int:
+        words = text.split()
+        if not words:
+            return y0
+
+        line = ""
+        y_cursor = y0
+        line_height = stats_font.get_height()
+
+        for word in words:
+            trial = word if not line else f"{line} {word}"
+            if stats_font.size(trial)[0] <= max_width:
+                line = trial
+                continue
+
+            surf = stats_font.render(line, True, color)
+            screen.blit(surf, (x0, y_cursor))
+            y_cursor += line_height + 2
+            line = word
+
+        if line:
+            surf = stats_font.render(line, True, color)
+            screen.blit(surf, (x0, y_cursor))
+            y_cursor += line_height + 2
+
+        return y_cursor
 
     # =======================
     # (1) MAIN STATS
@@ -709,43 +1072,56 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
     screen.blit(stats_font.render("World elements:", True, (220, 220, 220)), (x, y))
     y += 18
 
-    # Planta
-    plant_rect = pygame.Rect(x, y, 10, 10)
-    pygame.draw.rect(screen, (0, 200, 0), plant_rect)
-    screen.blit(stats_font.render(
-        "Plant: green square (food for herbivores/omnivores)",
-        True, (200, 200, 200)),
-        (x + 16, y))
-    y += 26
+    icon_box = 12
+    icon_pad_y = 2
+    text_x = x + icon_box + 8
+    text_max_w = max(10, panel_right - 10 - text_x)
+
+    # Plant
+    y0 = y
+    pygame.draw.rect(screen, (0, 200, 0), pygame.Rect(x, y + icon_pad_y, icon_box, icon_box))
+    y_text_end = blit_wrapped("Plant: green square (food for herbivores/omnivores)", text_x, y, text_max_w)
+    y = y0 + max(icon_box + icon_pad_y, y_text_end - y0) + 6
 
     # Herbivore
-    pygame.draw.circle(screen, (0, 255, 0), (x + 6, y + 8), 6, 2)
-    screen.blit(stats_font.render(
-        "Herbivore: circle (eats plants)",
-        True, (200, 200, 200)),
-        (x + 18, y))
-    y += 22
+    y0 = y
+    pygame.draw.circle(
+        screen,
+        (0, 255, 0),
+        (x + icon_box // 2, y + icon_pad_y + icon_box // 2),
+        icon_box // 2 - 1,
+        2,
+    )
+    y_text_end = blit_wrapped("Herbivore: circle (eats plants)", text_x, y, text_max_w)
+    y = y0 + max(icon_box + icon_pad_y, y_text_end - y0) + 6
 
     # Omnivore
-    omni_rect = pygame.Rect(x, y, 12, 12)
-    pygame.draw.rect(screen, (255, 255, 0), omni_rect, 2)
-    screen.blit(stats_font.render(
-        "Omnivore: square (plants & creatures)",
-        True, (200, 200, 200)),
-        (x + 18, y))
-    y += 24
+    y0 = y
+    pygame.draw.rect(screen, (255, 255, 0), pygame.Rect(x, y + icon_pad_y, icon_box, icon_box), 2)
+    y_text_end = blit_wrapped("Omnivore: square (plants & creatures)", text_x, y, text_max_w)
+    y = y0 + max(icon_box + icon_pad_y, y_text_end - y0) + 6
 
     # Carnivore
-    tri = [(x + 4, y + 14), (x + 12, y + 2), (x + 20, y + 14)]
+    y0 = y
+    tri = [
+        (x + icon_box // 2, y + icon_pad_y),
+        (x + 1, y + icon_pad_y + icon_box - 1),
+        (x + icon_box - 1, y + icon_pad_y + icon_box - 1),
+    ]
     pygame.draw.polygon(screen, (255, 0, 0), tri, 2)
-    screen.blit(stats_font.render(
-        "Carnivore: triangle (eats creatures)",
-        True, (200, 200, 200)),
-        (x + 26, y))
-    y += 26
+    y_text_end = blit_wrapped("Carnivore: triangle (eats creatures)", text_x, y, text_max_w)
+    y = y0 + max(icon_box + icon_pad_y, y_text_end - y0) + 6
 
     # =======================
-    # (3) SPECIES SIZES (VARIABLE)
+    # (3) CONTROLS (FIXED POSITION)
+    # =======================
+    y += 6
+    screen.blit(stats_font.render("Controls:", True, (220, 220, 220)), (x, y))
+    y += 18
+    y = blit_wrapped("ESC/Q: quit; SPACE: pause/resume; R: reset; F11: fullscreen", x, y, panel_right - 10 - x)
+
+    # =======================
+    # (4) SPECIES SIZES (VARIABLE)
     # =======================
     y += 10
     screen.blit(stats_font.render("Species sizes:", True, (220, 220, 220)), (x, y))
@@ -753,8 +1129,39 @@ def draw_world(screen: pygame.Surface, sim: Simulation, stats_font: pygame.font.
 
     for species_id, count in sorted(stats["species_counts"].items()):
         color = sim.get_species_color(species_id)
+
+        diets = [c.genome.diet for c in sim.creatures if c.alive and c.species_id == species_id]
+        avg_diet = (sum(diets) / len(diets)) if diets else 0.0
+        if avg_diet < 0.33:
+            species_shape = "herbivore"
+        elif avg_diet > 0.66:
+            species_shape = "carnivore"
+        else:
+            species_shape = "omnivore"
+
+        icon_size = 12
+        icon_x = x
+        icon_y = y + 1
+        if species_shape == "herbivore":
+            pygame.draw.circle(
+                screen,
+                color,
+                (icon_x + icon_size // 2, icon_y + icon_size // 2),
+                icon_size // 2 - 1,
+                0,
+            )
+        elif species_shape == "omnivore":
+            pygame.draw.rect(screen, color, pygame.Rect(icon_x, icon_y, icon_size, icon_size), 0)
+        else:
+            tri = [
+                (icon_x + icon_size // 2, icon_y),
+                (icon_x + 1, icon_y + icon_size - 1),
+                (icon_x + icon_size - 1, icon_y + icon_size - 1),
+            ]
+            pygame.draw.polygon(screen, color, tri, 0)
+
         surf = stats_font.render(f"S{species_id}: {count}", True, color)
-        screen.blit(surf, (x, y))
+        screen.blit(surf, (x + icon_size + 8, y))
         y += surf.get_height() + 2
 
 
